@@ -59,6 +59,8 @@ mod update;
 mod voice;
 #[cfg(windows)]
 mod webview_drop;
+#[cfg(windows)]
+mod webview_recover;
 mod webview_menu;
 mod webview_memory;
 mod whatsapp;
@@ -1246,6 +1248,8 @@ pub fn run() {
                 platform::make_non_activating(&win);
                 #[cfg(windows)]
                 webview_drop::install(&handle);
+                #[cfg(windows)]
+                webview_recover::install(&handle);
                 #[cfg(windows)]
                 webview_menu::install(&handle);
                 island::apply_geometry(&handle, &loaded.screen, None);
