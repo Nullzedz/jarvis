@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::AppHandle;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_rustls::rustls::{crypto::ring as ring_provider, pki_types::ServerName, ClientConfig, RootCertStore};
 
 pub const ID: &str = "integration_gmail";
@@ -23,7 +23,12 @@ const SHOWN: usize = 4;
 /// A whole poll never reads more than this from the server.
 const LIMIT: usize = 2 * 1024 * 1024;
 
-type Stream = BufReader<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+/// Reaching Gmail and signing in, or a short answer from it, takes longer than this: given up.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// A refused address and app password aren't sent again for this long, unless they change.
+const REFUSED_FOR: Duration = Duration::from_secs(15 * 60);
+
+type Tls = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
 /// One untagged answer: its text, with each literal replaced by « {#i} », and the literals.
 #[derive(Debug, Default)]
@@ -32,11 +37,15 @@ struct Answer {
     lits: Vec<Vec<u8>>,
 }
 
-struct Imap {
-    s: Stream,
+struct Imap<S = Tls> {
+    s: BufReader<S>,
+    /// A line's start, kept when a wait for its end is given up (`idle`).
+    part: Vec<u8>,
     tag: u32,
     read: usize,
     limit: usize,
+    /// The last command was answered with a refusal (not a dropped connection).
+    refused: bool,
 }
 
 impl Imap {
@@ -50,14 +59,20 @@ impl Imap {
         let tcp = tokio::net::TcpStream::connect((HOST, 993)).await.map_err(|_| crate::i18n::t("Couldn't reach Gmail."))?;
         let name = ServerName::try_from(HOST).map_err(|e| e.to_string())?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|_| crate::i18n::t("Couldn't reach Gmail."))?;
-        let mut imap = Imap { s: BufReader::new(tls), tag: 0, read: 0, limit: LIMIT };
+        let mut imap = Imap::over(tls);
         imap.line().await?; // the greeting
         Ok(imap)
     }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Imap<S> {
+    fn over(stream: S) -> Self {
+        Imap { s: BufReader::new(stream), part: Vec::new(), tag: 0, read: 0, limit: LIMIT, refused: false }
+    }
 
     async fn line(&mut self) -> Result<Vec<u8>, String> {
-        let mut buf = Vec::new();
-        self.s.read_until(b'\n', &mut buf).await.map_err(|e| e.to_string())?;
+        self.s.read_until(b'\n', &mut self.part).await.map_err(|e| e.to_string())?;
+        let buf = std::mem::take(&mut self.part);
         self.read += buf.len();
         if buf.is_empty() {
             return Err(crate::i18n::t("Gmail closed the connection."));
@@ -72,6 +87,7 @@ impl Imap {
     async fn run(&mut self, command: &str) -> Result<Vec<Answer>, String> {
         self.tag += 1;
         self.read = 0;
+        self.refused = false;
         let tag = format!("J{}", self.tag);
         self.s.get_mut().write_all(format!("{tag} {command}\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -84,6 +100,7 @@ impl Imap {
                 if rest.starts_with("OK") {
                     return Ok(out);
                 }
+                self.refused = true;
                 return Err(if rest.contains("AUTHENTICATIONFAILED") || command.starts_with("LOGIN") {
                     crate::i18n::t("Gmail refused this address or app password.")
                 } else {
@@ -109,6 +126,57 @@ impl Imap {
             }
         }
     }
+}
+
+/// `work`, or « Couldn't reach Gmail. » once `limit` has passed.
+async fn within<T>(limit: Duration, work: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::time::timeout(limit, work).await.unwrap_or_else(|_| Err(crate::i18n::t("Couldn't reach Gmail.")))
+}
+
+/// The address and app password to sign in with. App passwords are shown in groups of four;
+/// Google takes them without the spaces.
+#[derive(Clone, PartialEq)]
+struct Login {
+    address: String,
+    password: String,
+}
+
+fn login() -> Option<Login> {
+    let (address, password) = crate::secrets::get(ADDRESS).zip(crate::secrets::get(PASSWORD))?;
+    Some(Login { address: address.trim().to_string(), password: password.chars().filter(|c| !c.is_whitespace()).collect() })
+}
+
+/// The last login Gmail refused, and when.
+static REFUSED: std::sync::Mutex<Option<(Login, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// Whether `login` is the one refused less than REFUSED_FOR ago.
+fn still_refused(refused: Option<&(Login, std::time::Instant)>, login: &Login, now: std::time::Instant) -> bool {
+    refused.is_some_and(|(l, at)| l == login && now.saturating_duration_since(*at) < REFUSED_FOR)
+}
+
+fn refused_lately(login: &Login) -> bool {
+    REFUSED.lock().is_ok_and(|r| still_refused(r.as_ref(), login, std::time::Instant::now()))
+}
+
+/// A new connection, signed in, with the inbox open read-only.
+async fn sign_in(login: &Login) -> Result<Imap, String> {
+    if refused_lately(login) {
+        return Err(crate::i18n::t("Gmail refused this address or app password."));
+    }
+    within(PATIENCE, async {
+        let mut imap = Imap::connect().await?;
+        if let Err(e) = imap.run(&format!("LOGIN {} {}", quote(&login.address), quote(&login.password))).await {
+            if imap.refused {
+                if let Ok(mut r) = REFUSED.lock() {
+                    *r = Some((login.clone(), std::time::Instant::now()));
+                }
+            }
+            return Err(e);
+        }
+        imap.run("EXAMINE INBOX").await?;
+        Ok(imap)
+    })
+    .await
 }
 
 fn literal(line: &str) -> Option<usize> {
@@ -180,34 +248,45 @@ fn text_of(bytes: Vec<u8>, charset: &str) -> String {
     }
 }
 
-/// « =?UTF-8?B?…?= » and « =?utf-8?Q?…?= » words, as people read them.
+/// « =?UTF-8?B?…?= » and « =?utf-8?Q?…?= » words, as people read them. Anything else that starts
+/// with « =? » is shown as it came: a sender can put any text in a header.
 fn header_text(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
+    let mut after_word = false;
     while let Some(start) = rest.find("=?") {
-        // The end is after « charset?B? » or « charset?Q? »: a Q text may itself start with « = »
-        // (« =?UTF-8?Q?=F0=9F… », an emoji), whose « ?= » isn't the end.
-        let text_at = rest[start + 2..].find('?').map(|q| start + 2 + q + 3).filter(|&t| t <= rest.len());
-        let Some(end) = text_at.and_then(|t| rest[t..].find("?=").map(|e| t + e)) else { break };
-        let word = &rest[start + 2..end];
-        let parts: Vec<&str> = word.splitn(3, '?').collect();
-        let between = &rest[..start];
+        let (between, word) = (&rest[..start], &rest[start + 2..]);
+        let Some((bytes, charset, next)) = encoded_word(word) else {
+            out.push_str(&rest[..start + 2]);
+            rest = word;
+            after_word = false;
+            continue;
+        };
         // Whitespace between two encoded words isn't shown.
-        if !(out.ends_with('\u{0}') && between.trim().is_empty()) {
+        if !(after_word && between.trim().is_empty()) {
             out.push_str(between);
         }
-        out = out.trim_end_matches('\u{0}').to_string();
-        if parts.len() == 3 {
-            let bytes = if parts[1].eq_ignore_ascii_case("B") { b64(parts[2]) } else { qp(parts[2], true) };
-            out.push_str(&text_of(bytes, parts[0]));
-            out.push('\u{0}');
-        } else {
-            out.push_str(&rest[start..end + 2]);
-        }
-        rest = &rest[end + 2..];
+        out.push_str(&text_of(bytes, charset));
+        rest = next;
+        after_word = true;
     }
     out.push_str(rest);
-    out.replace('\u{0}', "").split_whitespace().collect::<Vec<_>>().join(" ")
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// « charset?B?text?= … », decoded: its bytes, its charset and what follows it. The end is looked
+/// for in the text only: a Q text may itself start with « = » (« UTF-8?Q?=F0=9F… », an emoji),
+/// and that « ?= » isn't the end.
+fn encoded_word(word: &str) -> Option<(Vec<u8>, &str, &str)> {
+    let (charset, rest) = word.split_once('?')?;
+    let (kind, rest) = rest.split_once('?')?;
+    let (text, next) = rest.split_once("?=")?;
+    let bytes = match kind {
+        "B" | "b" => b64(text),
+        "Q" | "q" => qp(text, true),
+        _ => return None,
+    };
+    Some((bytes, charset, next))
 }
 
 /// A header's value from « From: …\r\nSubject: … » (folded lines joined).
@@ -267,7 +346,7 @@ fn snippet_of(raw: &[u8], most: usize) -> String {
     let mut decoded = decoded;
     for (open, close) in [("<style", "</style>"), ("<head", "</head>"), ("<!--", "-->")] {
         // ASCII lowercase keeps every byte where it is, so its positions fit `decoded`.
-        while let Some(a) = decoded.to_ascii_lowercase().find(open) {
+        while let Some(a) = opening(&decoded.to_ascii_lowercase(), open) {
             let end = decoded.to_ascii_lowercase()[a..].find(close).map(|e| a + e + close.len()).unwrap_or(decoded.len());
             decoded.replace_range(a..end, " ");
         }
@@ -297,6 +376,12 @@ fn snippet_of(raw: &[u8], most: usize) -> String {
     }
     let text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">");
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
+}
+
+/// Where the tag `open` starts in `html`; « <header> » isn't « <head ».
+fn opening(html: &str, open: &str) -> Option<usize> {
+    let whole = |i: usize| open == "<!--" || !html[i + open.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-');
+    html.match_indices(open).map(|(i, _)| i).find(|&i| whole(i))
 }
 
 /// « 26-Nov-2026 09:42:00 +0100 » → milliseconds since 1970.
@@ -402,7 +487,8 @@ fn item_of(a: &Answer) -> Option<Item> {
     let from = header(&head, "From");
     let address = from.rsplit('<').next().map(|r| r.trim_end_matches('>').trim().to_string()).filter(|s| s.contains('@')).unwrap_or_else(|| from.trim().to_string());
     // An attachment's name, as BODYSTRUCTURE gives it: « "FILENAME" "report.pdf" » (or "NAME").
-    let lower = a.text.to_lowercase();
+    // ASCII only: other letters can change length in lowercase, and these positions are used on `a.text`.
+    let lower = a.text.to_ascii_lowercase();
     let mut files = Vec::new();
     for key in ["\"filename\" \"", "\"name\" \""] {
         let mut at = 0;
@@ -433,8 +519,7 @@ fn item_of(a: &Answer) -> Option<Item> {
 /// costs a TLS handshake and a login, about a second (the Mail page asks several things at once).
 struct Live {
     imap: Imap,
-    address: String,
-    password: String,
+    login: Login,
     used: std::time::Instant,
 }
 
@@ -445,25 +530,18 @@ type Job<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, S
 /// `job` on the live connection (one call at a time); a fresh connection after 10 idle minutes,
 /// a new address or app password, or once more when the old one has dropped.
 async fn with_live<T>(limit: usize, job: impl for<'a> Fn(&'a mut Imap, &'a str) -> Job<'a, T>) -> Result<T, String> {
-    let (Some(address), Some(password)) = (crate::secrets::get(ADDRESS), crate::secrets::get(PASSWORD)) else {
-        return Err(crate::i18n::t("Not connected"));
-    };
-    let address = address.trim().to_string();
-    // App passwords are shown in groups of four; Google takes them without the spaces.
-    let password: String = password.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(login) = login() else { return Err(crate::i18n::t("Not connected")) };
     let mut g = LIVE.lock().await;
     for attempt in 0..2 {
-        let reuse = attempt == 0 && g.as_ref().is_some_and(|l| l.address == address && l.password == password && l.used.elapsed() < Duration::from_secs(600));
+        let reuse = attempt == 0 && g.as_ref().is_some_and(|l| l.login == login && l.used.elapsed() < Duration::from_secs(600));
         if !reuse {
             *g = None;
-            let mut imap = Imap::connect().await?;
-            imap.run(&format!("LOGIN {} {}", quote(&address), quote(&password))).await?;
-            imap.run("EXAMINE INBOX").await?;
-            *g = Some(Live { imap, address: address.clone(), password: password.clone(), used: std::time::Instant::now() });
+            let imap = sign_in(&login).await?;
+            *g = Some(Live { imap, login: login.clone(), used: std::time::Instant::now() });
         }
         let live = g.as_mut().expect("just opened");
         live.imap.limit = limit;
-        match tokio::time::timeout(Duration::from_secs(40), job(&mut live.imap, &live.address)).await {
+        match tokio::time::timeout(Duration::from_secs(40), job(&mut live.imap, &live.login.address)).await {
             Ok(Ok(v)) => {
                 live.used = std::time::Instant::now();
                 return Ok(v);
@@ -592,8 +670,8 @@ pub async fn starred(most: usize) -> Result<Vec<Value>, String> {
 // What makes mail apps feel instant: they answer from a copy they keep and sync only what
 // changed, never waiting on the server while you look (Superhuman's « 100 ms rule »; IMAP's
 // own incremental sync). JARVIS keeps the inbox's last WINDOW days and the starred mail, in
-// memory only (never written to disk), synced a minute apart: new mail by UID, read and star
-// marks for the rest, and what left the inbox dropped.
+// memory only (never written to disk), synced when Gmail says something changed and every 5
+// minutes: new mail by UID, read and star marks for the rest, and what left the inbox dropped.
 
 const WINDOW: i64 = 62;
 
@@ -611,6 +689,8 @@ struct Copy {
 }
 
 static COPY: std::sync::Mutex<Option<Copy>> = std::sync::Mutex::new(None);
+/// One sync at a time: each starts from the copy the last one left.
+static SYNCING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn held<T>(f: impl FnOnce(&Copy) -> T) -> Option<T> {
     COPY.lock().ok()?.as_ref().map(f)
@@ -671,10 +751,11 @@ async fn delta_on(imap: &mut Imap, since: i64, known: std::collections::HashSet<
 
 /// One sync: what's new, what changed, what left. The first one fetches the whole window.
 pub async fn sync() -> Result<(), String> {
-    let address = crate::secrets::get(ADDRESS).map(|a| a.trim().to_string()).unwrap_or_default();
+    let _one_at_a_time = SYNCING.lock().await;
+    let Some(login) = login() else { return Err(crate::i18n::t("Not connected")) };
     let today = days_from_civil(crate::platform::local_time().year as i64, crate::platform::local_time().month as i64, crate::platform::local_time().day as i64);
     // Another account, or none yet: from scratch.
-    let mut copy = held(|c| c.clone()).filter(|c| c.account == address).unwrap_or_else(|| Copy { account: address.clone(), since: today - WINDOW, ..Copy::default() });
+    let mut copy = held(|c| c.clone()).filter(|c| c.account == login.address).unwrap_or_else(|| Copy { account: login.address.clone(), since: today - WINDOW, ..Copy::default() });
     let since = copy.since;
     let known: std::collections::HashSet<u64> = copy.items.iter().map(|i| i.uid).collect();
     let known_starred: std::collections::HashSet<u64> = copy.starred.iter().map(|i| i.uid).collect();
@@ -716,6 +797,11 @@ pub async fn sync() -> Result<(), String> {
     let keep: std::collections::HashSet<u64> = copy.items.iter().rev().take(10).map(|i| i.uid).collect();
     copy.snippets.retain(|u, _| keep.contains(u));
     if let Ok(mut c) = COPY.lock() {
+        // Signed out, or into another account, while it ran: this mail isn't kept. Looked up with
+        // the copy locked, so `forget` always comes after a copy it should drop.
+        if self::login().as_ref() != Some(&login) {
+            return Err(crate::i18n::t("Not connected"));
+        }
         *c = Some(copy);
     }
     Ok(())
@@ -736,6 +822,25 @@ fn running() -> bool {
     configured() && !integrations::PAUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The address or app password was saved or cleared in Settings: the last account's mail goes at
+/// once, a refusal no longer counts, and the new account is read.
+pub fn login_changed(app: &AppHandle) {
+    if let Ok(mut r) = REFUSED.lock() {
+        *r = None;
+    }
+    if let Ok(mut c) = COPY.lock() {
+        *c = None;
+    }
+    integrations::emit(app, IntegrationUpdate { id: ID, data: json!({}), error: None, event: None });
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        *LIVE.lock().await = None;
+        if running() {
+            poll(app).await;
+        }
+    });
+}
+
 /// Gmail disconnected (its address or app password cleared): the mail it held goes from memory
 /// at once, and so does the open connection.
 async fn forget() {
@@ -749,20 +854,20 @@ async fn forget() {
 /// (« * n EXISTS »), leaves (« EXPUNGE ») or is read or starred (« FETCH »): synced at once. IDLE
 /// is renewed every 25 minutes (Gmail ends it at 29). Returns when JARVIS pauses or Gmail goes.
 async fn idle(app: &AppHandle) -> Result<(), String> {
-    let (Some(address), Some(password)) = (crate::secrets::get(ADDRESS), crate::secrets::get(PASSWORD)) else { return Ok(()) };
-    let signed = (address.clone(), password.clone());
-    let same = move || crate::secrets::get(ADDRESS).zip(crate::secrets::get(PASSWORD)).as_ref() == Some(&signed);
-    let password: String = password.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut imap = Imap::connect().await?;
-    imap.run(&format!("LOGIN {} {}", quote(address.trim()), quote(&password))).await?;
-    imap.run("EXAMINE INBOX").await?;
+    let Some(signed) = login() else { return Ok(()) };
+    // Refused a moment ago (by a sync or by this): quiet until it changes or the wait is over.
+    if refused_lately(&signed) {
+        return Ok(());
+    }
+    let mut imap = sign_in(&signed).await?;
+    let same = || login().as_ref() == Some(&signed);
     crate::log::line("gmail: push on");
     while running() {
         imap.tag += 1;
         let tag = format!("J{}", imap.tag);
         imap.s.get_mut().write_all(format!("{tag} IDLE\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
         imap.read = 0;
-        if !imap.line().await?.starts_with(b"+") {
+        if !within(PATIENCE, imap.line()).await?.starts_with(b"+") {
             return Err(crate::i18n::t("Gmail closed the connection."));
         }
         let renew = std::time::Instant::now() + Duration::from_secs(25 * 60);
@@ -784,7 +889,7 @@ async fn idle(app: &AppHandle) -> Result<(), String> {
             }
         };
         imap.s.get_mut().write_all(b"DONE\r\n").await.map_err(|e| e.to_string())?;
-        while !imap.line().await?.starts_with(tag.as_bytes()) {}
+        while !within(PATIENCE, imap.line()).await?.starts_with(tag.as_bytes()) {}
         if !same() {
             return Ok(());
         }
@@ -923,6 +1028,78 @@ mod tests {
         assert_eq!(m["storeId"], "gmail");
         assert_eq!(m["hour"], 9);
     }
+
+    #[test]
+    fn a_malformed_encoded_word_is_shown_as_it_came() {
+        // Each of these once cut inside a character, which closes the app (#126).
+        assert_eq!(header_text("=?x?\u{1F600}"), "=?x?\u{1F600}");
+        assert_eq!(header_text("=?x?\u{1F600}?abc?="), "=?x?\u{1F600}?abc?=");
+        for text in ["=?", "=?=?", "=?a?", "=?a?B", "=?a?B?", "=?a?B?x", "=?UTF-8?X?abc?=", "é=?é?é?é"] {
+            assert_eq!(header_text(text), text);
+        }
+        // A good word after a bad one is still read.
+        assert_eq!(header_text("=?oops =?UTF-8?Q?Caf=C3=A9?= ok"), "=?oops Café ok");
+    }
+
+    #[test]
+    fn attachment_names_are_found_after_letters_that_change_length_in_lowercase() {
+        // « İ » is longer in lowercase (#126).
+        let a = Answer {
+            text: "* 1 FETCH (UID 7 BODYSTRUCTURE ((\"NAME\" \"\u{130}\u{130}\u{130}\") (\"ATTACHMENT\" (\"FILENAME\" \"\u{e9}\u{e9}.pdf\"))))".into(),
+            lits: vec![],
+        };
+        assert_eq!(item_of(&a).unwrap().files, vec!["\u{e9}\u{e9}.pdf", "\u{130}\u{130}\u{130}"]);
+    }
+
+    #[test]
+    fn a_header_tag_is_not_the_head() {
+        assert_eq!(snippet(b"<html><head><title>x</title></head><body><header>Logo</header><p>Your invoice is ready</p>"), "Logo Your invoice is ready");
+        assert_eq!(snippet(b"<head lang=\"en\"><title>x</title></head><p>Hi</p>"), "Hi");
+    }
+
+    #[test]
+    fn a_refused_login_waits_and_a_changed_one_does_not() {
+        let login = |p: &str| Login { address: "sam@example.com".into(), password: p.into() };
+        let at = std::time::Instant::now();
+        let refused = Some((login("old"), at));
+        assert!(still_refused(refused.as_ref(), &login("old"), at + Duration::from_secs(30)));
+        assert!(!still_refused(refused.as_ref(), &login("new"), at + Duration::from_secs(30)));
+        assert!(!still_refused(refused.as_ref(), &login("old"), at + REFUSED_FOR));
+        assert!(!still_refused(None, &login("old"), at));
+    }
+
+    #[test]
+    fn a_line_cut_by_a_timeout_is_whole_the_next_time() {
+        tauri::async_runtime::block_on(async {
+            let (ours, mut server) = tokio::io::duplex(256);
+            let mut imap = Imap::over(ours);
+            server.write_all(b"* 5 EXI").await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(50), imap.line()).await.is_err());
+            server.write_all(b"STS\r\n").await.unwrap();
+            assert_eq!(imap.line().await.unwrap(), b"* 5 EXISTS\r\n");
+        });
+    }
+
+    #[test]
+    fn a_refusal_is_told_from_a_dropped_connection() {
+        tauri::async_runtime::block_on(async {
+            let (ours, mut server) = tokio::io::duplex(256);
+            let mut imap = Imap::over(ours);
+            server.write_all(b"J1 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n").await.unwrap();
+            assert!(imap.run("LOGIN a b").await.is_err());
+            assert!(imap.refused);
+            drop(server);
+            assert!(imap.run("LOGIN a b").await.is_err());
+            assert!(!imap.refused);
+        });
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_given_up_on() {
+        tauri::async_runtime::block_on(async {
+            let (ours, _server) = tokio::io::duplex(256);
+            let mut imap = Imap::over(ours);
+            assert!(within(Duration::from_millis(50), imap.line()).await.is_err());
+        });
+    }
 }
-
-

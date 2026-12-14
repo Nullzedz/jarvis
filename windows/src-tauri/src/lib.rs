@@ -695,6 +695,9 @@ fn secret_set(app: AppHandle, key: String, value: String) -> Result<(), String> 
     if key == "gitea-token" || key == "gitea-url" {
         integrations::gitea_credentials_changed(&app);
     }
+    if key == gmail::ADDRESS || key == gmail::PASSWORD {
+        gmail::login_changed(&app);
+    }
     Ok(())
 }
 
@@ -710,6 +713,9 @@ fn secret_clear(app: AppHandle, key: String) -> Result<(), String> {
     }
     if key == "gitea-token" || key == "gitea-url" {
         integrations::gitea_credentials_changed(&app);
+    }
+    if key == gmail::ADDRESS || key == gmail::PASSWORD {
+        gmail::login_changed(&app);
     }
     Ok(())
 }
